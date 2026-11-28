@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>AR rajz</title>
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;background:#000;color:#fff;font:16px/1.4 system-ui,-apple-system,sans-serif;touch-action:none;-webkit-user-select:none;user-select:none}
+video,canvas{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px;text-align:center;background:#111;z-index:5}
+#start h1{font-size:34px}
+#start p{max-width:30em;opacity:.8}
+button{font:inherit;color:#fff;background:#ff3b6b;border:0;border-radius:999px;padding:14px 28px;min-height:44px}
+#bar{position:fixed;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center;padding:12px 12px calc(12px + env(safe-area-inset-bottom));background:linear-gradient(transparent,#000a);z-index:3}
+#bar button{padding:10px 16px;background:#fff2;backdrop-filter:blur(8px)}
+.sw{width:36px;height:36px;border-radius:50%;border:3px solid #fff6;padding:0}
+.sw.on{border-color:#fff}
+#info{position:fixed;top:calc(10px + env(safe-area-inset-top));left:10px;right:10px;text-align:center;font-size:13px;opacity:.85;z-index:3;text-shadow:0 1px 3px #000}
+label{font-size:13px;display:flex;align-items:center;gap:6px}
+input[type=range]{width:110px}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<canvas id="c"></canvas>
+<div id="info">Rajzolj az ujjaddal, aztán forgasd el a telefont</div>
+<div id="bar">
+  <span id="sws"></span>
+  <button id="undo">Vissza</button>
+  <button id="clear">Törlés</button>
+  <label>Látószög <input id="fov" type="range" min="40" max="95" value="66"></label>
+</div>
+<div id="start">
+  <h1>AR rajz</h1>
+  <p>A kamera képére rajzolsz, a vonalak pedig a térben maradnak, amikor elforgatod a telefont. Engedélyezd a kamerát és a mozgásérzékelőt. Álló helyzetben működik a legjobban.</p>
+  <button id="go">Indítás</button>
+  <p id="err" style="color:#ff8aa5"></p>
+</div>
+<script>
+{
+const v=document.getElementById('v'),c=document.getElementById('c'),ctx=c.getContext('2d');
+const info=document.getElementById('info'),err=document.getElementById('err');
+const colors=['#ff3b6b','#ffd400','#00e0a0','#3aa0ff','#ffffff'];
+let color=colors[0],strokes=[],cur=null,R=null,W=0,H=0,dpr=1,fovDeg=66;
+
+// színválasztó
+const sws=document.getElementById('sws');
+sws.innerHTML=colors.map((k,i)=>`<button class="sw${i?'':' on'}" data-c="${k}" style="background:${k}"></button>`).join(' ');
+sws.addEventListener('click',e=>{const b=e.target.closest('.sw');if(!b)return;color=b.dataset.c;sws.querySelectorAll('.sw').forEach(x=>x.classList.toggle('on',x===b));});
+document.getElementById('undo').onclick=()=>strokes.pop();
+document.getElementById('clear').onclick=()=>{strokes=[]};
+document.getElementById('fov').oninput=e=>fovDeg=+e.target.value;
+
+function resize(){dpr=devicePixelRatio||1;W=innerWidth;H=innerHeight;c.width=W*dpr;c.height=H*dpr;ctx.setTransform(dpr,0,0,dpr,0,0);}
+addEventListener('resize',resize);resize();
+
+// eszköz -> világ forgatási mátrix (W3C DeviceOrientation, Z-X'-Y'')
+function rotMatrix(a,b,g){
+  const d=Math.PI/180,cA=Math.cos(a*d),sA=Math.sin(a*d),cB=Math.cos(b*d),sB=Math.sin(b*d),cG=Math.cos(g*d),sG=Math.sin(g*d);
+  return [cA*cG-sA*sB*sG,-cB*sA,cA*sG+cG*sA*sB,
+          cG*sA+cA*sB*sG,cA*cB,sA*sG-cA*cG*sB,
+          -cB*sG,sB,cB*cG];
+}
+function onOri(e){if(e.alpha==null)return;R=rotMatrix(e.alpha,e.beta,e.gamma);}
+const scrAngle=()=>((screen.orientation&&screen.orientation.angle)??window.orientation??0)*Math.PI/180;
+const focal=()=>(Math.max(W,H)/2)/Math.tan(fovDeg*Math.PI/360);
+
+// világ irány -> képernyő pont
+function project(p){
+  // eszköz koordináták: R^T * p
+  const x=R[0]*p[0]+R[3]*p[1]+R[6]*p[2],y=R[1]*p[0]+R[4]*p[1]+R[7]*p[2],z=R[2]*p[0]+R[5]*p[1]+R[8]*p[2];
+  if(z>-0.05)return null; // a kamera mögött
+  const t=scrAngle(),ct=Math.cos(t),st=Math.sin(t);
+  const xs=x*ct-y*st,ys=x*st+y*ct,f=focal();
+  return [W/2+f*xs/-z,H/2-f*ys/-z];
+}
+// képernyő pont -> világ irány
+function unproject(sx,sy){
+  const f=focal(),xs=(sx-W/2)/f,ys=-(sy-H/2)/f,t=-scrAngle(),ct=Math.cos(t),st=Math.sin(t);
+  let x=xs*ct-ys*st,y=xs*st+ys*ct,z=-1;const n=Math.hypot(x,y,z);x/=n;y/=n;z/=n;
+  return [R[0]*x+R[1]*y+R[2]*z,R[3]*x+R[4]*y+R[5]*z,R[6]*x+R[7]*y+R[8]*z];
+}
+
+// rajzolás érintéssel
+c.addEventListener('pointerdown',e=>{if(!R)return;cur={color,w:6,pts:[unproject(e.clientX,e.clientY)]};strokes.push(cur);c.setPointerCapture(e.pointerId);info.style.opacity=0;});
+c.addEventListener('pointermove',e=>{if(cur&&R)cur.pts.push(unproject(e.clientX,e.clientY));});
+const end=()=>{cur=null};c.addEventListener('pointerup',end);c.addEventListener('pointercancel',end);
+
+function frame(){
+  ctx.clearRect(0,0,W,H);
+  if(R){
+    ctx.lineCap=ctx.lineJoin='round';
+    for(const s of strokes){
+      ctx.strokeStyle=s.color;ctx.lineWidth=s.w;ctx.shadowColor='#0008';ctx.shadowBlur=4;
+      ctx.beginPath();let prev=null;
+      for(const p of s.pts){const q=project(p);
+        if(q&&prev)ctx.lineTo(q[0],q[1]);else if(q)ctx.moveTo(q[0],q[1]);
+        if(q&&!prev&&s.pts.length===1){ctx.lineTo(q[0]+.1,q[1]);}
+        prev=q;}
+      ctx.stroke();
+    }
+  }
+  requestAnimationFrame(frame);
+}
+
+document.getElementById('go').onclick=async()=>{
+  err.textContent='';
+  try{
+    if(typeof DeviceOrientationEvent!=='undefined'&&DeviceOrientationEvent.requestPermission){
+      const r=await DeviceOrientationEvent.requestPermission();
+      if(r!=='granted')throw new Error('A mozgásérzékelő engedélyét elutasítottad.');
+    }
+    addEventListener('deviceorientation',onOri);
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('A kamera nem érhető el. Az oldalnak HTTPS-en kell futnia.');
+    const st=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}},audio:false});
+    v.srcObject=st;await v.play();
+    document.getElementById('start').style.display='none';
+    setTimeout(()=>{if(!R)info.textContent='Nem jön adat a giroszkópból. Ez a készülék vagy böngésző nem támogatja.';},1500);
+    frame();
+  }catch(e){err.textContent=e.message||String(e);}
+};
+}
+</script>
+</body>
+</html>
